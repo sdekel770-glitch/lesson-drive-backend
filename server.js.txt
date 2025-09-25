@@ -1,0 +1,169 @@
+// server.js
+require('dotenv').config();
+const express = require('express');
+const multer = require('multer');
+const cors = require('cors');
+const fs = require('fs');
+const {google} = require('googleapis');
+const {Readable} = require('stream');
+
+const app = express();
+app.use(cors());
+app.use(express.json({limit: '30mb'}));
+app.use(express.urlencoded({ extended: true, limit: '30mb' }));
+const upload = multer({ storage: multer.memoryStorage() });
+
+const PORT = process.env.PORT || 3000;
+const BASE_URL = process.env.BASE_URL; // https://your-backend.onrender.com
+const CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
+const DRIVE_FOLDER_NAME = process.env.DRIVE_FOLDER_NAME || 'MaagarHashiurim';
+
+// Redirect URI must be: `${BASE_URL}/oauth2callback`
+const REDIRECT_URI = `${BASE_URL}/oauth2callback`;
+
+if(!CLIENT_ID || !CLIENT_SECRET || !BASE_URL){
+  console.error('Missing env: set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and BASE_URL');
+  process.exit(1);
+}
+
+const oauth2Client = new google.auth.OAuth2(CLIENT_ID, CLIENT_SECRET, REDIRECT_URI);
+
+// Helper: prefer REFRESH_TOKEN env var (safer in production)
+const REFRESH_FROM_ENV = process.env.REFRESH_TOKEN || null;
+if(REFRESH_FROM_ENV){
+  oauth2Client.setCredentials({ refresh_token: REFRESH_FROM_ENV });
+}
+
+// Utility to convert buffer -> stream
+function bufferToStream(buffer){
+  return Readable.from(buffer);
+}
+
+const drive = google.drive({version:'v3', auth: oauth2Client});
+const docs = google.docs({version:'v1', auth: oauth2Client});
+
+// 1) start OAuth
+app.get('/auth', (req,res)=>{
+  const scopes = [
+    'https://www.googleapis.com/auth/drive.file',
+    'https://www.googleapis.com/auth/documents'
+  ];
+  const url = oauth2Client.generateAuthUrl({ access_type:'offline', scope:scopes, prompt:'consent' });
+  res.redirect(url);
+});
+
+// 2) callback
+app.get('/oauth2callback', async (req,res)=>{
+  try{
+    const code = req.query.code;
+    if(!code) return res.status(400).send('No code');
+    const {tokens} = await oauth2Client.getToken(code);
+    oauth2Client.setCredentials(tokens);
+    // Show refresh token (if present) so user can copy it to Render env var
+    const refresh_token = tokens.refresh_token || process.env.REFRESH_TOKEN || null;
+    res.send(`<h3>החיבור ל-Google Drive הושלם ✅</h3>
+      <p>העתיקי את המפתח בתיבה למטה והדביקי אותו כ-ENV בשם <b>REFRESH_TOKEN</b> בשרת (Render/Heroku ועוד):</p>
+      <textarea style="width:100%;height:120px">${refresh_token || 'אין refresh_token בסשן זה — וודאי שביצעת אישור עם prompt consent'}</textarea>
+      <p>לאחר מכן חזרי לאפליקציה שלך. אפשר לסגור חלון זה.</p>`);
+  } catch(err){
+    console.error('oauth error', err);
+    res.status(500).send('OAuth error: ' + String(err));
+  }
+});
+
+// helper: find or create a folder in root
+async function findOrCreateFolder(name){
+  const q = `name='${name.replace(/'/g,"\\'")}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+  const r = await drive.files.list({ q, fields:'files(id,name)' });
+  if(r.data.files && r.data.files.length>0) return r.data.files[0].id;
+  const c = await drive.files.create({ requestBody:{ name, mimeType:'application/vnd.google-apps.folder' }, fields:'id' });
+  return c.data.id;
+}
+
+// upload buffer to drive inside parent folder
+async function uploadFileToDrive(parentId, fileName, mimeType, buffer){
+  const res = await drive.files.create({
+    requestBody: { name:fileName, parents:[parentId] },
+    media: { mimeType, body: bufferToStream(buffer) },
+    fields: 'id,webViewLink'
+  });
+  return res.data;
+}
+
+// create doc (plain text content), move to folder and return webViewLink
+async function createGoogleDoc(folderId, title, contentText){
+  const createRes = await docs.documents.create({ requestBody: { title } });
+  const docId = createRes.data.documentId;
+  // move to folder
+  const file = await drive.files.get({ fileId: docId, fields:'parents' });
+  const prevParents = file.data.parents ? file.data.parents.join(',') : '';
+  await drive.files.update({ fileId: docId, addParents: folderId, removeParents: prevParents, fields:'id,parents' });
+  // insert text at start
+  const requests = [{ insertText: { location:{ index:1 }, text: contentText } }];
+  await docs.documents.batchUpdate({ documentId: docId, requestBody: { requests } });
+  const meta = await drive.files.get({ fileId: docId, fields:'id,webViewLink' });
+  return { docId: meta.data.id, webViewLink: meta.data.webViewLink };
+}
+
+// upload lesson endpoint
+app.post('/uploadLesson', upload.array('files'), async (req,res)=>{
+  try {
+    // ensure we have refresh token (environment or via prior oauth)
+    const refresh = process.env.REFRESH_TOKEN;
+    if(!refresh){
+      return res.status(400).json({ error: 'Drive לא מחובר. המדריכה צריכה לבצע /auth תחילה ולשים REFRESH_TOKEN כ-env.' });
+    }
+    oauth2Client.setCredentials({ refresh_token: refresh });
+
+    const meta = JSON.parse(req.body.meta || '{}');
+    const rootFolderId = await findOrCreateFolder(DRIVE_FOLDER_NAME);
+
+    const studentSafe = (meta.studentName || 'unknown').replace(/[^\w\u0590-\u05FF\s\-]/g,'');
+    // check for subfolder
+    const q = `'${rootFolderId}' in parents and name='${studentSafe.replace(/'/g,"\\'")}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+    const existing = await drive.files.list({ q, fields:'files(id,name)' });
+    let studentFolderId;
+    if(existing.data.files && existing.data.files.length>0) studentFolderId = existing.data.files[0].id;
+    else {
+      const sub = await drive.files.create({ requestBody:{ name: studentSafe, mimeType:'application/vnd.google-apps.folder', parents:[rootFolderId] }, fields:'id' });
+      studentFolderId = sub.data.id;
+    }
+
+    // upload files
+    const uploadedFiles = [];
+    if(req.files && req.files.length>0){
+      for(const f of req.files){
+        const up = await uploadFileToDrive(studentFolderId, f.originalname, f.mimetype || 'application/octet-stream', f.buffer);
+        uploadedFiles.push({ id: up.id, name: f.originalname, webViewLink: up.webViewLink });
+      }
+    }
+
+    // build doc content
+    const title = `${meta.topic || 'שיעור'} - ${meta.studentName || 'סטודנטית'} - ${new Date().toLocaleDateString('he-IL')}`;
+    let content = `שם הסטודנטית: ${meta.studentName || '—'}\nבית ספר: ${meta.school || '—'} • כיתה: ${meta.clazz || '—'} • מקצוע: ${meta.subject || '—'}\n\n`;
+    content += `נושא: ${meta.topic || '—'}\nמטרת על: ${meta.goalGift || '—'}\n\nתקציר:\n${meta.summary || '—'}\n\nשלבים:\n`;
+    if(meta.stages){
+      content += `פתיח: ${meta.stages.open || '—'}\nהקנייה: ${meta.stages.teach || '—'}\nהתנסות שיתופית: ${meta.stages.collaborate || '—'}\nהערכה חווייתית: ${meta.stages.experientialAssess || '—'}\nסיכום: ${meta.stages.wrap || '—'}\nצידה לדרך: ${meta.stages.takeAway || '—'}\n\n`;
+    }
+    content += `רפלקציה:\nאייקון: ${meta.selfIcon || '—'}\nאממ…: ${meta.reflWhat || '—'}\nמשהו שעבד: ${meta.reflGood || '—'}\nמשהו לשפר: ${meta.reflImprove || '—'}\nרעיון: ${meta.reflIdea || '—'}\n\n`;
+    if(uploadedFiles.length>0){
+      content += 'קבצים:\n';
+      uploadedFiles.forEach(f=> content += `${f.name} • ${f.webViewLink || 'קישור פנימי'}\n`);
+    }
+
+    const {docId, webViewLink} = await createGoogleDoc(studentFolderId, title, content);
+
+    return res.json({ ok:true, docId, webViewLink, uploadedFiles });
+  } catch(err){
+    console.error('uploadLesson error', err);
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+app.get('/status', (req,res)=>{
+  const connected = !!process.env.REFRESH_TOKEN;
+  res.json({ connected });
+});
+
+app.listen(PORT, ()=>console.log(`Server listening on ${PORT}`));
